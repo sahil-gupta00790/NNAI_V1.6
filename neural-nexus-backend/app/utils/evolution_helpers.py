@@ -549,4 +549,153 @@ def mutate_weights_uniform_random(
     mutated_chromosome[num_hyperparams:] = weights
     return mutated_chromosome
 
+def evaluate_population_multi_objective(
+    population: List[np.ndarray],
+    model_definition_path: str,
+    class_name: str,
+    task_eval_func: callable,
+    device: torch.device,
+    model_args_static: List[Any],
+    model_kwargs_static: Dict[str, Any],
+    eval_config: Dict[str, Any],
+    num_hyperparams: int,
+    evolvable_hyperparams_config: Dict[str, Dict[str, Any]]
+) -> np.ndarray:
+    """
+    Evaluates population and returns an (N x M) array where N is population size 
+    and M is the number of objectives.
+    """
+    num_individuals = len(population)
+    # We assume the user's task_eval_func now returns a LIST of floats
+    all_objectives = []
+    hyperparam_keys = list(evolvable_hyperparams_config.keys())
+
+    # Pre-load Model Class (Logic from your original helper)
+    spec = importlib.util.spec_from_file_location("model_mod", model_definition_path)
+    model_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(model_module)
+    ModelClass = getattr(model_module, class_name)
+
+    for i, chromosome in enumerate(population):
+        try:
+            # 1. Decode & Instantiate
+            hparams = decode_hyperparameters(chromosome[:num_hyperparams], hyperparam_keys, evolvable_hyperparams_config) if num_hyperparams > 0 else {}
+            model = ModelClass(*model_args_static, **{**model_kwargs_static, **hparams})
+            model.to(device)
+            
+            # 2. Load Weights
+            if len(chromosome) > num_hyperparams:
+                load_weights_from_flat(model, chromosome[num_hyperparams:])
+            
+            # 3. Multi-objective Eval
+            model.eval()
+            with torch.no_grad():
+                # EXPECTATION: task_eval_func returns [obj1, obj2, ...]
+                objs = task_eval_func(model, {**eval_config, 'device': device})
+                
+                # Ensure it's a list/array
+                if not isinstance(objs, (list, np.ndarray)):
+                    objs = [objs] # Fallback for single objective
+                all_objectives.append(objs)
+
+        except Exception as e:
+            logger.error(f"NSGA-II Eval Error ind {i}: {e}")
+            # Penalty: Very low values for all objectives
+            all_objectives.append([-1e9] * 2) # Adjust size based on your objectives
+        finally:
+            del model
+            if device.type == 'cuda': torch.cuda.empty_cache()
+
+    return np.array(all_objectives, dtype=np.float32)
+
+def fast_non_dominated_sort(objectives: np.ndarray) -> List[List[int]]:
+    """
+    Computes Pareto Fronts. 
+    Returns a list of lists containing indices of individuals in each front.
+    """
+    num_individuals = objectives.shape[0]
+    domination_count = np.zeros(num_individuals)
+    dominated_set = [[] for _ in range(num_individuals)]
+    fronts = [[]]
+
+    for p in range(num_individuals):
+        for q in range(num_individuals):
+            # Check if P dominates Q
+            # (P is better or equal in all, and strictly better in at least one)
+            if all(objectives[p] >= objectives[q]) and any(objectives[p] > objectives[q]):
+                dominated_set[p].append(q)
+            elif all(objectives[q] >= objectives[p]) and any(objectives[q] > objectives[p]):
+                domination_count[p] += 1
+        
+        if domination_count[p] == 0:
+            fronts[0].append(p)
+
+    i = 0
+    while len(fronts[i]) > 0:
+        next_front = []
+        for p in fronts[i]:
+            for q in dominated_set[p]:
+                domination_count[q] -= 1
+                if domination_count[q] == 0:
+                    next_front.append(q)
+        i += 1
+        fronts.append(next_front)
+    
+    return [f for f in fronts if len(f) > 0]
+
+
+def calculate_crowding_distance(objectives: np.ndarray, front: List[int]) -> np.ndarray:
+    """
+    Calculates crowding distance for individuals in a specific front.
+    """
+    distance = np.zeros(len(front))
+    num_objectives = objectives.shape[1]
+    
+    for m in range(num_objectives):
+        # Sort front by current objective
+        sorted_indices = sorted(range(len(front)), key=lambda i: objectives[front[i]][m])
+        
+        # Set infinite distance to boundary points (always preserve them)
+        distance[sorted_indices[0]] = 1e9
+        distance[sorted_indices[-1]] = 1e9
+        
+        # Range of the objective
+        obj_range = objectives[front[sorted_indices[-1]]][m] - objectives[front[sorted_indices[0]]][m]
+        if obj_range == 0: continue
+            
+        for i in range(1, len(front) - 1):
+            distance[sorted_indices[i]] += (objectives[front[sorted_indices[i+1]]][m] - 
+                                          objectives[front[sorted_indices[i-1]]][m]) / obj_range
+    return distance
+
+def select_parents_nsga2(
+    population: List[np.ndarray],
+    ranks: np.ndarray, # Rank of each individual (lower is better)
+    crowding_distances: np.ndarray, # Distance (higher is better)
+    num_parents: int,
+    tournament_size: int = 2
+) -> List[np.ndarray]:
+    """
+    Selects parents using Binary Tournament based on Rank and Crowding Distance.
+    """
+    parents = []
+    pop_size = len(population)
+    
+    for _ in range(num_parents):
+        candidates = np.random.choice(pop_size, tournament_size, replace=False)
+        # Winner logic:
+        # 1. Lower Rank wins
+        # 2. If ranks are equal, Higher Crowding Distance wins
+        best_idx = candidates[0]
+        for i in range(1, tournament_size):
+            curr = candidates[i]
+            if ranks[curr] < ranks[best_idx]:
+                best_idx = curr
+            elif ranks[curr] == ranks[best_idx]:
+                if crowding_distances[curr] > crowding_distances[best_idx]:
+                    best_idx = curr
+                    
+        parents.append(population[best_idx].copy())
+        
+    return parents
 # --- End of Helper Functions ---
